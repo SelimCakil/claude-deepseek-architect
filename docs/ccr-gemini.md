@@ -96,6 +96,10 @@ ccr-durum        # router + gateway ikisi de AYAKTA olmali
 `gemini_interactions`), gateway API anahtarını (`APIKEYS`) ve takeover-kapalı
 ayarı yazar. Dönen `CCR_GATEWAY_KEY` değerini `.keys.ps1`'e yazın.
 
+`ccr-virtual-profiles.js`: `/model` ad eşlemesini (üç kademe, §4) **ve**
+`Router.fallback` zincirini yazar. İkisi de aynı `app_config` satırında durur,
+bu yüzden seed'den **sonra** çalıştırılmalı.
+
 Doğrulama:
 
 ```powershell
@@ -106,11 +110,29 @@ curl.exe -s http://127.0.0.1:3456/v1/messages -H "x-api-key: $env:CCR_GATEWAY_KE
 
 ### Anahtar değiştirme (rotasyon)
 
-Gemini anahtarı `gateway.config.json`'da **düz metin** durur. Değiştirmek için:
+Gemini anahtarı `gateway.config.json`'da **düz metin** durur. Rotasyonun beş
+adımı da otomatik: `scripts/rotate-gemini-key.ps1` (profilde `gemini-anahtar`).
 
 1. https://aistudio.google.com/apikey → eskiyi sil, yeni oluştur
-2. `~/.claudex/.keys.ps1` → `$GEMINI_API_KEY` güncelle
-3. `ccr stop` → env'i tazele → `node scripts/ccr-seed.js` → `ccr start --no-open` → `ccr-durum`
+2. Script'i çalıştır — anahtarı **gizli** sorar, ekranda görünmez ve
+   PSReadLine geçmişine düşmez:
+
+```powershell
+gemini-anahtar                  # gizli soru (onerilen)
+gemini-anahtar -FromClipboard   # panodan
+```
+
+Script sırayla: **doğrular** (`models.list` + gerçek `generateContent` çağrısı)
+→ `.keys.ps1`'i yedekleyip **yazar** → CCR'ı **yeniden seed** eder (provider +
+sanal profiller + fallback) → servisi başlatıp `3456`/`3457` sağlığını bekler →
+gateway üzerinden **uçtan uca test** eder.
+
+> Doğrulama önce yapılır: yeni anahtar geçersizse `.keys.ps1` **hiç
+> değiştirilmez**, yani çalışan kurulum bozulmaz. Her yazımdan önce
+> `~/.claude/backups/keys-<tarih>.ps1` yedeği alınır.
+
+Elle yapmak gerekirse: `ccr stop` → env'i tazele → `node scripts/ccr-seed.js`
+→ `node scripts/ccr-virtual-profiles.js` → `ccr start --no-open` → `ccr-durum`.
 
 İki ayrı **yerel** sır var, karıştırma:
 
@@ -129,12 +151,20 @@ seçince Claude Code `claude-opus-4-8` gönderir → CCR `400 model_resolution`
 hatası verir. (DeepSeek/Moonshot endpoint'leri bilinmeyen model adını tolere
 edip kendi modeliyle cevaplar; CCR etmez.)
 
-Çözüm: `virtualModelProfiles` ile ad eşleme — `scripts/ccr-virtual-profiles.js`:
+Çözüm: `virtualModelProfiles` ile ad eşleme — `scripts/ccr-virtual-profiles.js`.
 
-| Gelen model adı | Yönlendiği |
-|---|---|
-| `claude-opus-4-8`, `claude-fable-5`, `claude-sonnet-5`, `opus`, `fable`, `sonnet` (+ `Fusion/` önekli hâlleri) | `gemini-pro-latest` |
-| `claude-haiku-*`, `haiku` | `gemini-flash-latest` |
+**Üç kademeli merdiven** (2026-07-22'de düzeltildi):
+
+| `/model` seçimi | Gelen model adı (+ `Fusion/` önekli hâlleri) | Yönlendiği |
+|---|---|---|
+| `opus`, `fable` | `claude-opus-4-8`, `claude-fable-5` | `gemini-pro-latest` (3.1 Pro) |
+| `sonnet` | `claude-sonnet-5` | `gemini-flash-latest` (3.6 Flash) |
+| `haiku` | `claude-haiku-4-5*` | `gemini-flash-lite-latest` (3.5 Flash Lite) |
+
+> **Neden değişti:** eskiden `sonnet` de Pro'ya gidiyordu. Pro'nun **günlük**
+> istek limiti dolunca (§5) `sonnet` de 429 veriyordu — güçlü modelin kotası
+> bitince orta model de kırık oluyordu. Artık yalnız `opus`/`fable` Pro'ya
+> gider; Pro kapalıyken `sonnet` ve `haiku` çalışır durumda kalır.
 
 **Tuzak 1:** core normalizasyonu her sanal profilde `id` alanını zorunlu tutar
 (`key` yetmez) — `id` yoksa profil **sessizce atlanır**.
@@ -146,6 +176,30 @@ edip kendi modeliyle cevaplar; CCR etmez.)
 Doğrulama: yukarıdaki curl'ü `"model":"claude-opus-4-8"` ile tekrarla →
 `200` ve yanıtta `"model":"gemini-3.1-pro-preview"` (sürüme göre değişir).
 
+### Fallback zinciri — kota oturumun ortasında bitince
+
+CCR'ın fallback'i **varsayılan olarak kapalıdır** (`mode: "off"`). Kapalıyken
+Pro'nun günlük kotası iş ortasında dolduğunda Claude Code o anda `429` alıp
+ölür. `ccr-virtual-profiles.js` zinciri açar:
+
+```js
+cfg.Router = cfg.Router || {};
+cfg.Router.fallback = {
+  mode: 'model-chain',
+  models: ['gemini/gemini-flash-latest', 'gemini/gemini-flash-lite-latest'],
+  retryCount: 1
+};
+```
+
+- `mode` değerleri (CCR bundle'ından): `"off"` | `"retry"` | `"model-chain"`.
+- `models` girdileri `provider/model` biçiminde **ve** `Providers[].models`
+  içinde tanımlı olmalı; değilse CCR girdiyi **sessizce listeden düşürür**.
+- Zincir `Router` seviyesine yazılır: `virtualModelProfiles[].baseModel`
+  yalnızca `fixed` / `request` destekler, oraya zincir yazılamaz.
+
+**Canlı doğrulandı:** Pro kotası doluyken `/model opus` isteği `429` aldı,
+otomatik `gemini-3.6-flash`'e düştü ve `200` döndü — oturum kesilmedi.
+
 ## 5. Model sürümleri ve ⚠️ Pro kota sınırı
 
 `-latest` alias'ları Google'ın o anki en yenisine gider — sürüm pinlemeye
@@ -155,38 +209,84 @@ tercih edildi ki "hep son sürüm" olsun.
 |---|---|
 | `gemini-pro-latest` | `gemini-3.1-pro-preview` |
 | `gemini-flash-latest` | `gemini-3.6-flash` |
+| `gemini-flash-lite-latest` | `gemini-3.5-flash-lite` |
 
 Sabit sürüm istenirse seed'deki pinli adlar `/model` ile seçilebilir
 (`gemini-3.1-pro-preview`, `gemini-3.6-flash`, `gemini-3.5-flash`).
 
-### ⚠️ Varsayılan neden Flash?
+> **⚠️ Gemini 2.5 emekli — kaçış yolu değil.** `gemini-2.5-pro` ve
+> `gemini-2.5-flash` artık **çağrılamıyor**: hem `v1` hem `v1beta` üzerinde
+> `HTTP 404` + *"This model is no longer available to new users"*. Tarihli
+> varyantlar da (`gemini-2.5-pro-preview-06-05` vb.) 404. `gemini-3-pro-preview`
+> de aynı şekilde 404. AI Studio kota panosunda 2.5 Pro satırı **görünse bile**
+> çağrılabilir değildir — o sadece eski kota kaydıdır. Yani "Pro kotası bitti,
+> 2.5 Pro'ya düşerim" diye bir seçenek **yok**; seed'deki model listesine
+> 2.5 adları eklenmemeli.
 
-Hesabın Gemini kotası **Pro modelinde çok düşük**. 2026-07-22 ölçümü — **CCR
-tamamen devre dışı bırakılıp doğrudan Google API'sine** yapıldı, yani bu CCR'ın
-suçu değil:
+### ⚠️ Asıl darboğaz: RPD (günlük istek sayısı), TPM değil
 
-| Model | ~2k token istek | ~5k token | ~25k token |
+> Bu bölümün ilk sürümü hatalıydı: "Pro büyük istekleri kaldıramıyor, ~5k
+> token'da 429" deniyordu. **Teşhis eksikti.** Gerçek sınır istek *boyutu*
+> değil, **günlük istek sayısı**.
+
+Tier 1 · Prepay hesabında AI Studio Rate Limit sayfasından okunan gerçek
+limitler (2026-07-22):
+
+| Model | RPM | TPM | **RPD (günlük istek)** |
 |---|---|---|---|
-| `gemini-pro-latest` | ✅ 200 | ❌ 429 | ❌ 429 |
-| `gemini-flash-latest` | ✅ 200 | ✅ 200 | ✅ 200 |
-| `gemini-flash-lite-latest` | ✅ 200 | ✅ 200 | ✅ 200 |
+| Gemini 3.1 **Pro** | 25 | 2M | **250** |
+| Gemini 3.6 Flash | 1.000 | 2M | **10.000** |
+| Gemini 3.5 Flash | 1.000 | 2M | **10.000** |
+| Gemini 3.5 Flash Lite | 4.000 | 4M | **150.000** |
 
-Claude Code'un **sistem promptu tek başına ~25k token**. Yani Pro modeli bu
-kotayla Claude Code'da **her istekte** `429 RESOURCE_EXHAUSTED` verir.
+TPM tarafında Pro ile Flash **aynı** (2M). Fark RPD'de: Pro'nun günlük limiti
+Flash'ın **40'ta biri**. Claude Code ajan döngüsünde **her araç çağrısı turu
+ayrı bir istektir** — 250 istek aktif kullanımda **birkaç saatte** biter.
+Ölçüm anında hesabın Pro satırı **251/250** ile dolmuştu.
 
-Bu yüzden varsayılan Flash'a alındı (`powershell-profile.ps1` → `gemini`):
+RPD dolduğunda **istek boyutundan bağımsız olarak** her çağrı 429 döner —
+1800 token'lık minik bir istek bile. Belirti bu yüzden "limit sıfırlanmış"
+gibi görünür ve yanıltıcıdır. RPD **gece yarısı (Pasifik saati)** sıfırlanır.
+
+Bu yüzden Pro günlük sürücü olamaz; varsayılan Flash
+(`powershell-profile.ps1` → `gemini`):
 
 ```
 ANTHROPIC_MODEL            = gemini,gemini-flash-latest
 ANTHROPIC_SMALL_FAST_MODEL = gemini,gemini-flash-lite-latest
 ```
 
-**Bu bir yapılandırma hatası değil, Google tarafındaki kota seviyesidir** —
-CCR'ı ne kadar temiz kurarsan kur değişmez.
+**Bu bir yapılandırma hatası değil, Google tarafındaki kotadır** — CCR'ı ne
+kadar temiz kurarsan kur değişmez. 429'un CCR'dan değil Google'dan geldiği,
+CCR tamamen bypass edilerek doğrulandı (`gemini-kota` komutu bunu her an
+tekrarlar).
 
-Pro'yu açmak istersen: https://aistudio.google.com/apikey → projenin
-faturalandırmasını/tier'ını yükselt. Sonra `gemini` terminalinde `/model` ile
-`opus`/`sonnet` seç → `gemini-pro-latest`'e gider (eşleme §4'te hazır).
+**Pro'yu gerçekten kullanmak için:**
+
+- **Seçici kullan:** varsayılan Flash kalsın, zor bir iş için `/model opus`.
+  250 istek/gün birkaç derin göreve yeter; bitince fallback zinciri (§4)
+  oturumu Flash'la sürdürür.
+- **Kalıcı çözüm — Tier 2:** 100 USD *harcama* + ilk başarılı ödemeden 3 gün
+  sonra **otomatik** yükselir. **Kredi/bakiye yüklemek tier yükseltmez** —
+  sayaç harcamaya bakar. "Ödeme yaptım ama hâlâ Tier 1" durumunun sebebi budur.
+- **Kontrol:** https://aistudio.google.com/rate-limit → Gemini 3 Pro satırı;
+  RPD çubuğu kırmızı/dolu ise teşhis budur.
+
+### Teşhis: hangi model şu an gerçekten çalışıyor?
+
+```powershell
+gemini-kota        # scripts/gemini-kota.ps1 — CCR'i bypass eder, dogrudan Google'a sorar
+```
+
+Üç kademeyi (Pro / Flash / Flash Lite) tek tek dener, hangisinin açık olduğunu
+ve 429 alanı ayrı ayrı gösterir. CCR devrede olmadığı için sonuç net: 429
+geliyorsa suçlu kotadır, CCR değil.
+
+| Belirti | Suçlu | Ne yap |
+|---|---|---|
+| `502 fetch failed` | CCR (gateway ölü) | `ccr-fix` |
+| `429` her istek boyutunda | Google RPD dolu | `gemini-kota` → ertesi gün ya da Tier 2 |
+| `404 no longer available` | Emekli model (2.5 ailesi) | model listesinden çıkar |
 
 Güncel model listesini çekmek için:
 
