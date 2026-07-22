@@ -198,6 +198,21 @@ function ccr-durum {
     }
 }
 
+# ── Gemini yardimci komutlari ────────────────────────────────────────────────
+#  Bu iki komut depodaki scripts/*.ps1 dosyalarini cagirir. Asagidaki yol,
+#  scripts/ icindeki PS dosyalarini nereye kopyaladiginiza gore ayarlanir
+#  (varsayilan: ~/.claude/bridges/ccr). ccr-seed.js ve ccr-virtual-profiles.js
+#  de ayni klasorde olmali - rotasyon script'i onlari yanindan calistirir.
+$CcrScriptDir = Join-Path $HOME ".claude\bridges\ccr"
+
+# Hangi Gemini modeli SU AN calisiyor? (dogrudan Google'a sorar, CCR bypass)
+# 429 goruyorsan suclu CCR mi Google kotasi mi - tek bakista ayirir.
+function gemini-kota { & (Join-Path $CcrScriptDir "gemini-kota.ps1") @args }
+
+# Gemini API anahtarini degistir (dogrula -> yaz -> yeniden seed -> uctan uca test).
+# Anahtar gizli sorulur; ekranda gorunmez, PSReadLine gecmisine dusmez.
+function gemini-anahtar { & (Join-Path $CcrScriptDir "rotate-gemini-key.ps1") @args }
+
 # Onarim: zorla tam yeniden baslatma (artik surecleri de oldurur).
 function ccr-fix {
     & ccr.cmd stop *> $null
@@ -219,12 +234,14 @@ function gemini {
     }
     if (-not (Ensure-CcrGateway)) { return }
     # VARSAYILAN FLASH — bilincli tercih, keyfi degil:
-    #   Hesabin Gemini KOTASI, Pro modelinde ~2k token'da tukeniyor
-    #   (429 RESOURCE_EXHAUSTED). Claude Code'un sistem promptu tek basina
-    #   ~25k token oldugu icin Pro her istekte patlar. Flash ayni yuku
-    #   sorunsuz tasiyor (2026-07-22 olcumu, CCR bypass edilerek dogrulandi).
-    #   Kota yukseltilirse: /model ile opus/sonnet sec -> Pro'ya gider.
-    #   Ayrinti: docs/ccr-gemini.md
+    #   Darbogaz istek BOYUTU degil, GUNLUK ISTEK SAYISI (RPD). Tier 1'de
+    #   Gemini 3.1 Pro = 250 istek/gun; Flash = 10.000. TPM ikisinde de 2M.
+    #   Claude Code ajan dongusunde her arac cagrisi turu ayri bir istektir,
+    #   yani 250 istek aktif kullanimda birkac saatte biter. RPD dolunca
+    #   istek boyutundan BAGIMSIZ olarak her cagri 429 doner.
+    #   Zor bir is icin: /model opus (-> Pro). Kota biterse CCR fallback
+    #   zinciri istegi Flash'a dusurur, oturum olmez.
+    #   Durum kontrolu: gemini-kota   |   Ayrinti: docs/ccr-gemini.md §5
     Invoke-ClaudeProvider -ClaudeArgs $args -EnvVars @{
         CLAUDE_CONFIG_DIR          = "$HOME\.claudex\profiles\gemini"
         ANTHROPIC_BASE_URL         = "http://127.0.0.1:3456"
@@ -365,8 +382,8 @@ function gemini-code {
         return
     }
     if (-not (Ensure-CcrGateway)) { return }
-    # Varsayilan Flash: Pro kotasi Claude Code'un istek boyutunu kaldirmiyor
-    # (bkz. gemini fonksiyonundaki not + docs/ccr-gemini.md).
+    # Varsayilan Flash: Pro'nun GUNLUK istek limiti (RPD) dar - 250/gun
+    # (bkz. gemini fonksiyonundaki not + docs/ccr-gemini.md §5).
     Set-CodeProvider -Label "Gemini" -EnvVars @{
         "CLAUDE_CONFIG_DIR"          = "$HOME\.claudex\profiles\gemini"
         "ANTHROPIC_BASE_URL"         = "http://127.0.0.1:3456"
