@@ -71,7 +71,7 @@ birlikte gösterir. Seçince ne olur:
 |---|---|
 | `deepseek` | ✅ Çalışır — DeepSeek endpoint'i bilinmeyen model adını tolere eder, kendi modeliyle cevaplar |
 | `kimi` | ✅ Çalışır — profildeki `ANTHROPIC_DEFAULT_*_MODEL` pin'leri her rumuzu `kimi-k3`'e eşler (Moonshot da tolere eder) |
-| `gemini` | ✅ Çalışır — ama ancak CCR `virtualModelProfiles` eşlemesi kurulduysa; yoksa `400 model_resolution` hatası. Kurulum: [`docs/ccr-gemini.md`](./docs/ccr-gemini.md) §3 |
+| `gemini` | ✅ Çalışır — ama ancak CCR `virtualModelProfiles` eşlemesi kurulduysa; yoksa `400 model_resolution` hatası. Claude Code adı bazen `Fusion/` önekiyle gönderir, eşleme her iki formu da içermeli. Kurulum: [`docs/ccr-gemini.md`](./docs/ccr-gemini.md) §4 |
 
 > Not: Bu geçişler "görünürde" Anthropic modeli seçer; cevabı her zaman o
 > terminalin sağlayıcısı verir. Amaç tek terminalde kalarak model rolü
@@ -107,13 +107,44 @@ Kurallar:
 ## Gemini kurulumu (CCR)
 
 Gemini'nin Anthropic-uyumlu endpoint'i yoktur; araya claude-code-router (CCR)
-girer. **UI gerekmez, headless kurulum** ve "sistemi çökerten takeover tuzağı"
-için: **[`docs/ccr-gemini.md`](./docs/ccr-gemini.md)**
+girer. **UI gerekmez, headless kurulum** ve tuzakların tamamı için:
+**[`docs/ccr-gemini.md`](./docs/ccr-gemini.md)**
 
 ```powershell
 node scripts/ccr-seed.js               # provider + gateway anahtarı + takeover kapalı
 node scripts/ccr-virtual-profiles.js   # /model ile claude-* seçimini Gemini'ye eşle
 ```
+
+### Bilinmesi şart olan iki şey
+
+**1. CCR iki süreçlidir — tek port yoklamak yetmez.**
+`3456` router (claude buraya bağlanır), `3458` yönetim UI, **`3457` core gateway
+ve bu ayrı bir child süreç**. Gateway ölüp router 3456'da ayakta kalabiliyor;
+o andan itibaren her istek `502 {"error":{"message":"fetch failed"}}` döner.
+Sağlık kontrolü bu yüzden `3457/health`'i de yoklar ve ölüyse ccr'ı **tamamen
+durdurup** yeniden başlatır (sadece `start` demek yetmez: 3456 dolu olduğu için
+"zaten çalışıyor" deyip çıkar).
+
+| Komut | Ne yapar |
+|---|---|
+| `ccr-durum` | router + gateway durumunu ayrı ayrı gösterir |
+| `ccr-fix` | zorla tam yeniden başlatma (artakalan süreçleri de öldürür) |
+
+**2. Varsayılan model Flash — bilinçli tercih.**
+Düşük tier'lı bir hesapta Gemini Pro kotası Claude Code'un istek boyutunu
+kaldırmıyor (sistem promptu tek başına ~25k token). CCR devre dışı bırakılıp
+doğrudan Google API'sine ölçüldü:
+
+| Model | ~2k token | ~5k token | ~25k token |
+|---|---|---|---|
+| `gemini-pro-latest` | ✅ 200 | ❌ 429 | ❌ 429 |
+| `gemini-flash-latest` | ✅ 200 | ✅ 200 | ✅ 200 |
+| `gemini-flash-lite-latest` | ✅ 200 | ✅ 200 | ✅ 200 |
+
+Kota yükseltilirse `/model` ile `opus`/`sonnet` seçince Pro'ya gidilir (eşleme hazır).
+
+> **Teşhis ayrımı:** `502 fetch failed` = CCR arızası (`ccr-fix`) ·
+> `429 RESOURCE_EXHAUSTED` = Google kotası (CCR'ın suçu değil).
 
 ---
 
@@ -127,7 +158,7 @@ node scripts/ccr-virtual-profiles.js   # /model ile claude-* seçimini Gemini'ye
 | DeepSeek API key | — | [platform.deepseek.com](https://platform.deepseek.com) |
 | Kimi API key | — | [platform.kimi.ai](https://platform.kimi.ai) |
 | Gemini API key | — | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
-| claude-code-router | v3+ (sadece gemini için) | `npm i -g @musistudio/claude-code-router` |
+| claude-code-router | v3+ (sadece gemini için) | `npm i -g @musistudio/claude-code-router@latest` |
 
 ---
 
