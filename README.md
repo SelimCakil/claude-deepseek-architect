@@ -71,7 +71,7 @@ birlikte gösterir. Seçince ne olur:
 |---|---|
 | `deepseek` | ✅ Çalışır — DeepSeek endpoint'i bilinmeyen model adını tolere eder, kendi modeliyle cevaplar |
 | `kimi` | ✅ Çalışır — profildeki `ANTHROPIC_DEFAULT_*_MODEL` pin'leri her rumuzu `kimi-k3`'e eşler (Moonshot da tolere eder) |
-| `gemini` | ✅ Çalışır — ama ancak CCR `virtualModelProfiles` eşlemesi kurulduysa; yoksa `400 model_resolution` hatası. Kurulum: [`docs/ccr-gemini.md`](./docs/ccr-gemini.md) §3 |
+| `gemini` | ✅ Çalışır — ama ancak CCR `virtualModelProfiles` eşlemesi kurulduysa; yoksa `400 model_resolution` hatası. Eşleme **üç kademeli**: opus/fable → Pro, sonnet → Flash, haiku → Flash Lite. Claude Code adı bazen `Fusion/` önekiyle gönderir, eşleme her iki formu da içermeli. Kurulum: [`docs/ccr-gemini.md`](./docs/ccr-gemini.md) §4 |
 
 > Not: Bu geçişler "görünürde" Anthropic modeli seçer; cevabı her zaman o
 > terminalin sağlayıcısı verir. Amaç tek terminalde kalarak model rolü
@@ -107,13 +107,72 @@ Kurallar:
 ## Gemini kurulumu (CCR)
 
 Gemini'nin Anthropic-uyumlu endpoint'i yoktur; araya claude-code-router (CCR)
-girer. **UI gerekmez, headless kurulum** ve "sistemi çökerten takeover tuzağı"
-için: **[`docs/ccr-gemini.md`](./docs/ccr-gemini.md)**
+girer. **UI gerekmez, headless kurulum** ve tuzakların tamamı için:
+**[`docs/ccr-gemini.md`](./docs/ccr-gemini.md)**
 
 ```powershell
 node scripts/ccr-seed.js               # provider + gateway anahtarı + takeover kapalı
-node scripts/ccr-virtual-profiles.js   # /model ile claude-* seçimini Gemini'ye eşle
+node scripts/ccr-virtual-profiles.js   # /model eşlemesi (3 kademe) + fallback zinciri
 ```
+
+| Komut | Ne yapar |
+|---|---|
+| `ccr-durum` | router (3456) + gateway (3457) durumunu ayrı ayrı gösterir |
+| `ccr-fix` | zorla tam yeniden başlatma (artakalan süreçleri de öldürür) |
+| `gemini-kota` | hangi Gemini modeli **şu an** çalışıyor — CCR'ı bypass edip doğrudan Google'a sorar |
+| `gemini-anahtar` | API anahtarı rotasyonu: doğrula → `.keys.ps1`'e yaz → yeniden seed → uçtan uca test |
+
+### Bilinmesi şart olan üç şey
+
+**1. CCR iki süreçlidir — tek port yoklamak yetmez.**
+`3456` router (claude buraya bağlanır), `3458` yönetim UI, **`3457` core gateway
+ve bu ayrı bir child süreç**. Gateway ölüp router 3456'da ayakta kalabiliyor;
+o andan itibaren her istek `502 {"error":{"message":"fetch failed"}}` döner.
+Sağlık kontrolü bu yüzden `3457/health`'i de yoklar ve ölüyse ccr'ı **tamamen
+durdurup** yeniden başlatır (sadece `start` demek yetmez: 3456 dolu olduğu için
+"zaten çalışıyor" deyip çıkar).
+
+**2. Varsayılan model Flash — sebep RPD (günlük istek), istek boyutu değil.**
+Tier 1 · Prepay hesabında AI Studio Rate Limit sayfasından okunan limitler
+(2026-07-22):
+
+| Model | RPM | TPM | **RPD (günlük istek)** |
+|---|---|---|---|
+| Gemini 3.1 **Pro** | 25 | 2M | **250** |
+| Gemini 3.6 Flash | 1.000 | 2M | **10.000** |
+| Gemini 3.5 Flash | 1.000 | 2M | **10.000** |
+| Gemini 3.5 Flash Lite | 4.000 | 4M | **150.000** |
+
+TPM'de Pro ile Flash aynı (2M); fark RPD'de — Pro, Flash'ın **40'ta biri**.
+Claude Code ajan döngüsünde **her araç çağrısı turu ayrı bir istektir**, yani
+250 istek aktif kullanımda birkaç saatte biter. RPD dolduğunda **istek
+boyutundan bağımsız olarak** her çağrı 429 döner (1800 token'lık minik istek
+bile) — belirti "limit sıfır" gibi görünür, yanıltıcıdır. Sayaç gece yarısı
+(Pasifik saati) sıfırlanır.
+
+Tier 2'ye çıkış: **100 USD harcama** + ilk başarılı ödemeden 3 gün sonra,
+otomatik. **Bakiye/kredi yüklemek tier yükseltmez** — sayaç harcamaya bakar.
+
+> `gemini-2.5-pro` / `gemini-2.5-flash` **emekli**: `v1` ve `v1beta`'da 404
+> ("no longer available to new users"). AI Studio kota panosunda satırı görünse
+> bile çağrılamaz — "2.5'e düşerim" diye bir kaçış yolu yok.
+
+**3. `/model` üç kademeli — ve kota bitince fallback devrede.**
+
+| `/model` | Gider | Not |
+|---|---|---|
+| `opus`, `fable` | `gemini-pro-latest` (3.1 Pro) | günlük 250 istek |
+| `sonnet` | `gemini-flash-latest` (3.6 Flash) | günlük sürücü |
+| `haiku` | `gemini-flash-lite-latest` (3.5 Flash Lite) | hızlı/ucuz |
+
+Eskiden `sonnet` de Pro'ya gidiyordu; Pro kotası bitince `sonnet` de kırılıyordu.
+Ayrıca CCR fallback zinciri açıldı (varsayılanı `mode:"off"` gelir):
+Pro'nun günlük kotası **oturumun ortasında** dolarsa istek ölmez, otomatik
+`flash` → `flash-lite` sırasına düşer. Canlı doğrulandı: Pro doluyken
+`/model opus` isteği 429 alıp `gemini-3.6-flash`'e düştü ve 200 döndü.
+
+> **Teşhis ayrımı:** `502 fetch failed` = CCR arızası (`ccr-fix`) ·
+> `429 RESOURCE_EXHAUSTED` = Google kotası, CCR'ın suçu değil (`gemini-kota`).
 
 ---
 
@@ -127,7 +186,7 @@ node scripts/ccr-virtual-profiles.js   # /model ile claude-* seçimini Gemini'ye
 | DeepSeek API key | — | [platform.deepseek.com](https://platform.deepseek.com) |
 | Kimi API key | — | [platform.kimi.ai](https://platform.kimi.ai) |
 | Gemini API key | — | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
-| claude-code-router | v3+ (sadece gemini için) | `npm i -g @musistudio/claude-code-router` |
+| claude-code-router | v3+ (sadece gemini için) | `npm i -g @musistudio/claude-code-router@latest` |
 
 ---
 
@@ -187,6 +246,19 @@ $CCR_WEB_AUTH_TOKEN = "<rastgele>"
 $CCR_GATEWAY_KEY    = "<ccr-seed.js çıktısı>"
 ```
 
+**4. CCR script'leri** (sadece `gemini` kullanacaksanız)
+
+`scripts/` altındaki dört dosyayı profildeki `$CcrScriptDir` ile aynı klasöre
+kopyalayın (varsayılan `~/.claude/bridges/ccr`) — `gemini-kota` ve
+`gemini-anahtar` komutları onları oradan çağırır:
+
+```powershell
+$dst = "$HOME\.claude\bridges\ccr"
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item scripts\ccr-seed.js, scripts\ccr-virtual-profiles.js, `
+          scripts\gemini-kota.ps1, scripts\rotate-gemini-key.ps1 $dst
+```
+
 ---
 
 ## Kullanım Senaryoları
@@ -198,6 +270,9 @@ $CCR_GATEWAY_KEY    = "<ccr-seed.js çıktısı>"
 | VS Code'u Claude'a döndür | `*-code-del` |
 | MD analizi + paralel görev | `claude` → MD ver |
 | Mimar'dan modele görev devri | köprü script'leri (yukarı) |
+| CCR ayakta mı / onar | `ccr-durum` / `ccr-fix` |
+| Gemini kotası dolu mu | `gemini-kota` |
+| Gemini anahtarını değiştir | `gemini-anahtar` |
 
 ---
 
